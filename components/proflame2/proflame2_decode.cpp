@@ -181,6 +181,18 @@ ProFlame2Decoder::Status ProFlame2Decoder::scan_framer_() {
   return Status::kPending;
 }
 
+ProFlame2Decoder::Status ProFlame2Decoder::flush(uint32_t now_us) {
+  if (bit_count_ == 0 || !have_last_edge_ ||
+      static_cast<uint32_t>(now_us - last_edge_us_) <= kBurstEndGapUs) {
+    return Status::kPending;
+  }
+  // Equivalent to the closing edge that never came: the line has held
+  // level_at_last_edge_ since last_edge_us_. ingest_edge appends those chips
+  // (the final packet's trailing chip lives here) and, since dt > 6 ms, runs
+  // the framer and clears the buffer.
+  return ingest_edge(now_us, level_at_last_edge_);
+}
+
 ProFlame2Decoder::Status
 ProFlame2Decoder::ingest_edge(uint32_t timestamp_us, bool level_after) {
   total_edges_++;

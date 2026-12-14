@@ -57,6 +57,40 @@ bool ProFlame2Component::learn_confirm() {
   }
 
   const auto &c = this->learn_candidate_;
+
+  if (this->is_relay_mode()) {
+    // RELAY: what we just captured is the OEM remote we listen to, NOT the
+    // identity we transmit with (that one is paired to the IFC as a new
+    // remote and stays as-is).
+    if ((c.serial & 0x00FFFFFFu) == (this->serial_number_ & 0x00FFFFFFu)) {
+      ESP_LOGE(TAG_LEARN,
+               "Captured serial 0x%06X equals the ESP's own serial — relay "
+               "needs the OEM remote and the ESP to have different identities",
+               static_cast<unsigned>(c.serial));
+      return false;
+    }
+    PairingIdentity id;
+    id.serial = c.serial & 0x00FFFFFFu;
+    id.c1 = c.c1;
+    id.d1 = c.d1;
+    id.c2 = c.c2;
+    id.d2 = c.d2;
+    const bool saved = this->save_remote_identity_(id);
+    this->stop_rx_capture();
+    if (!saved) {
+      ESP_LOGE(TAG_LEARN, "NVS save failed; staying converged for retry");
+      return false;
+    }
+    this->set_remote_identity(id.serial, id.c1, id.d1, id.c2, id.d2);
+    this->remote_sync_.reset();
+    this->reinit_radio_();
+    this->learn_state_ = LearnState::kPersisted;
+    this->learn_persisted_ms_ = millis();
+    ESP_LOGI(TAG_LEARN, "OEM remote learned for relay: serial=0x%06X",
+             static_cast<unsigned>(id.serial));
+    return true;
+  }
+
   const bool ok = this->save_learned_state_(c.serial, c.c1, c.d1, c.c2, c.d2);
   this->stop_rx_capture();
 
@@ -73,6 +107,8 @@ bool ProFlame2Component::learn_confirm() {
   this->ecc_c2_ = c.c2 & 0x0F;
   this->ecc_d2_ = c.d2 & 0x0F;
   this->config_source_ = ConfigSource::kNvsLearned;
+  // New identity: whatever we knew about the old remote no longer applies.
+  this->remote_sync_.reset();
 
   // Bring the CC1101 back to the same clean register set setup() leaves it
   // in. Without this, the next TX inherits the RX-mode FOCCFG / AGCCTRL2/1/0

@@ -130,6 +130,33 @@ void ProFlame2Component::setup() {
   this->load_learned_state_();
   this->publish_diagnostic_sensors_();
 
+  if (this->monitor_enabled_) {
+    if (this->gdo0_pin_ == nullptr) {
+      ESP_LOGE(TAG, "remote_mode needs gdo0_pin; OEM remote handling disabled");
+      this->monitor_enabled_ = false;
+    } else {
+      if (this->is_relay_mode()) {
+        this->load_remote_identity_();
+        if (this->remote_id_valid_ &&
+            this->remote_id_.serial == (this->serial_number_ & 0x00FFFFFFu)) {
+          // Same serial on both sides = a cloned pairing. Relaying would mean
+          // the OEM remote still reaches the IFC directly, so fall back.
+          ESP_LOGE(TAG,
+                   "remote_mode: relay, but the OEM remote and the ESP share "
+                   "serial 0x%06X (cloned pairing). Running as SYNC. Give the "
+                   "ESP its own serial_number and pair it as a new remote.",
+                   static_cast<unsigned>(this->remote_id_.serial));
+          this->remote_sync_.set_mode(RemoteMode::kSync);
+        } else if (!this->remote_id_valid_) {
+          ESP_LOGW(TAG,
+                   "remote_mode: relay, but no OEM remote identity yet. Press "
+                   "Pair Remote and use the OEM remote to learn it.");
+        }
+      }
+      this->load_remote_state_();
+    }
+  }
+
   // init state — flame and fan default to max so a "Power ON" out of the
   // box gives the fireplace a usable burner level + airflow without the
   // user having to dial them up first. Secondary flame defaults to ON
@@ -172,6 +199,11 @@ void ProFlame2Component::loop() {
         (now - this->last_transmission_ >= MIN_TRANSMISSION_INTERVAL)) {
       this->send_pending_ = false;
       this->buffer_dirty_ = false;
+      if (this->monitor_enabled_) {
+        this->remote_sync_.set_local_known(true);
+        this->publish_command_source_(this->next_tx_source_);
+        this->next_tx_source_ = "home_assistant";
+      }
       this->transmit_command();
     }
   }
@@ -182,6 +214,7 @@ void ProFlame2Component::loop() {
   if (this->learn_state_ != LearnState::kIdle) {
     this->service_learn_();
   }
+  this->service_monitor_();
 
   // NOTE: tx_repeat_left_ is always 0 in normal operation — transmit_command()
   // uses a single contiguous burst for all repeats. Block retained for potential
@@ -244,6 +277,18 @@ void ProFlame2Component::dump_config() {
 
   const uint8_t partnum = this->read_status_register(0x30);
   const uint8_t version = this->read_status_register(0x31);
+  ESP_LOGCONFIG(TAG, "  OEM remote mode: %s",
+                !this->monitor_enabled_ ? "off"
+                : this->is_relay_mode() ? "relay"
+                                        : "sync");
+  if (this->is_relay_mode()) {
+    if (this->remote_id_valid_) {
+      ESP_LOGCONFIG(TAG, "  OEM remote serial: 0x%06X",
+                    static_cast<unsigned>(this->remote_id_.serial));
+    } else {
+      ESP_LOGCONFIG(TAG, "  OEM remote serial: (not learned yet)");
+    }
+  }
   ESP_LOGCONFIG(TAG, "  CC1101 Part Number: 0x%02X", partnum);
   ESP_LOGCONFIG(TAG, "  CC1101 Version: 0x%02X", version);
 
@@ -418,15 +463,11 @@ void ProFlame2Component::build_packet(uint8_t *packet) {
   uint8_t serial2 = (this->serial_number_ >> 8) & 0xFF;
   uint8_t serial3 = this->serial_number_ & 0xFF;
 
-  uint8_t cmd1 = (this->current_state_.pilot_cpi ? 0x80 : 0x00) |
-                 ((this->current_state_.light_level & 0x07) << 4) |
-                 (this->current_state_.thermostat ? 0x02 : 0x00) |
-                 (this->current_state_.power ? 0x01 : 0x00);
-
-  uint8_t cmd2 = (this->current_state_.secondary_flame ? 0x80 : 0x00) |
-                 ((this->current_state_.fan_level & 0x07) << 4) |
-                 (this->current_state_.aux_power ? 0x08 : 0x00) |
-                 (this->current_state_.flame_level & 0x07);
+  // Bit layout shared with the RX/monitor path (FireplaceFields in
+  // proflame2_sync.h) so encode and decode can't drift apart.
+  const WireState wire = this->local_wire_();
+  uint8_t cmd1 = wire.cmd1;
+  uint8_t cmd2 = wire.cmd2;
 
   // ECC algorithm:  X = (c ^ (hi<<1) ^ hi ^ (lo<<1)) & 0xF
   //                 Y = (d ^ hi ^ lo) & 0xF
@@ -748,7 +789,14 @@ void ProFlame2Component::service_tx_() {
   }
 }
 
-void ProFlame2Component::queue_send() { this->send_pending_ = true; }
+void ProFlame2Component::queue_send() {
+  // Remote monitor is mirroring a remote packet into the entities: the
+  // fireplace already obeyed the remote, so don't echo it over RF.
+  if (this->applying_remote_) {
+    return;
+  }
+  this->send_pending_ = true;
+}
 
 // Control methods
 void ProFlame2Component::set_power(bool state) {

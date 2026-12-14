@@ -20,9 +20,10 @@ from esphome.const import (
     CONF_CS_PIN,
     CONF_OUTPUT_ID,
     CONF_SENSOR,
+    CONF_TRIGGER_ID,
     ENTITY_CATEGORY_DIAGNOSTIC,
 )
-from esphome import pins
+from esphome import automation, pins
 
 DEPENDENCIES = ["spi", "switch", "number", "button", "light", "fan", "climate", "sensor"]
 AUTO_LOAD = ["switch", "number", "button", "light", "fan", "climate", "sensor", "binary_sensor", "text_sensor"]
@@ -121,6 +122,36 @@ CONF_ECC_D2 = "d2"
 CONF_SERIAL_NUMBER_SENSOR = "serial_number_sensor"
 CONF_ECC_CONSTANTS_SENSOR = "ecc_constants_sensor"
 CONF_PAIRING_SOURCE_SENSOR = "pairing_source_sensor"
+
+# OEM remote handling (docs/remote-monitor.md)
+CONF_REMOTE_MODE = "remote_mode"
+CONF_REMOTE_SERIAL_NUMBER = "remote_serial_number"
+CONF_REMOTE_ECC_CONSTANTS = "remote_ecc_constants"
+CONF_REMOTE_LOCKOUT = "remote_lockout"
+CONF_CONFLICT_POLICY = "conflict_policy"
+CONF_LAST_COMMAND_SOURCE = "last_command_source"
+CONF_ON_REMOTE_COMMAND = "on_remote_command"
+
+RemoteMode = proflame2_ns.enum("RemoteMode", is_class=True)
+REMOTE_MODES = {
+    "off": None,
+    "sync": RemoteMode.kSync,
+    "relay": RemoteMode.kRelay,
+}
+ProFlame2RemoteLockoutSwitch = proflame2_ns.class_(
+    "ProFlame2RemoteLockoutSwitch", switch.Switch, cg.Component
+)
+
+ConflictPolicy = proflame2_ns.enum("ConflictPolicy", is_class=True)
+CONFLICT_POLICIES = {
+    "adopt": ConflictPolicy.kAdopt,
+    "reassert": ConflictPolicy.kReassert,
+    "reassert_off_only": ConflictPolicy.kReassertOffOnly,
+}
+RemoteCommandTrigger = proflame2_ns.class_(
+    "RemoteCommandTrigger",
+    automation.Trigger.template(cg.std_string, cg.std_string),
+)
 
 CONF_UI = "ui"
 CONF_DISPLAY = "display"
@@ -250,8 +281,64 @@ CONFIG_SCHEMA = cv.Schema(
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
             icon="mdi:database-search",
         ),
+        cv.Optional(CONF_REMOTE_MODE, default="off"): cv.one_of(
+            *REMOTE_MODES, lower=True
+        ),
+        cv.Optional(CONF_CONFLICT_POLICY): cv.enum(CONFLICT_POLICIES, lower=True),
+        # RELAY: the OEM remote's identity. Optional — on-device learn-mode
+        # (Pair Remote) fills it in and overrides this via NVS.
+        cv.Optional(CONF_REMOTE_SERIAL_NUMBER): cv.hex_uint32_t,
+        cv.Optional(CONF_REMOTE_ECC_CONSTANTS): ECC_SCHEMA,
+        cv.Optional(CONF_REMOTE_LOCKOUT): switch.switch_schema(
+            ProFlame2RemoteLockoutSwitch, icon="mdi:remote-off"
+        ),
+        cv.Optional(CONF_LAST_COMMAND_SOURCE): text_sensor.text_sensor_schema(
+            icon="mdi:remote",
+        ),
+        cv.Optional(CONF_ON_REMOTE_COMMAND): automation.validate_automation(
+            {
+                cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
+                    RemoteCommandTrigger
+                ),
+            }
+        ),
     }
 ).extend(spi.spi_device_schema())
+
+
+def _validate_monitor(config):
+    mode = config[CONF_REMOTE_MODE]
+    if mode != "off" and CONF_GDO0_PIN not in config:
+        raise cv.Invalid(f"{CONF_REMOTE_MODE}: {mode} requires {CONF_GDO0_PIN}")
+    for key in (CONF_LAST_COMMAND_SOURCE, CONF_ON_REMOTE_COMMAND):
+        if key in config and mode == "off":
+            raise cv.Invalid(f"{key} requires {CONF_REMOTE_MODE}: sync or relay")
+    if CONF_CONFLICT_POLICY in config and mode != "sync":
+        raise cv.Invalid(f"{CONF_CONFLICT_POLICY} only applies to {CONF_REMOTE_MODE}: sync")
+    relay_only = (
+        CONF_REMOTE_SERIAL_NUMBER,
+        CONF_REMOTE_ECC_CONSTANTS,
+        CONF_REMOTE_LOCKOUT,
+    )
+    for key in relay_only:
+        if key in config and mode != "relay":
+            raise cv.Invalid(f"{key} only applies to {CONF_REMOTE_MODE}: relay")
+    if (CONF_REMOTE_SERIAL_NUMBER in config) != (CONF_REMOTE_ECC_CONSTANTS in config):
+        raise cv.Invalid(
+            f"set both {CONF_REMOTE_SERIAL_NUMBER} and {CONF_REMOTE_ECC_CONSTANTS}, or neither"
+        )
+    if (
+        CONF_REMOTE_SERIAL_NUMBER in config
+        and (config[CONF_REMOTE_SERIAL_NUMBER] & 0xFFFFFF)
+        == (config[CONF_SERIAL_NUMBER] & 0xFFFFFF)
+    ):
+        raise cv.Invalid(
+            f"{CONF_REMOTE_SERIAL_NUMBER} must differ from {CONF_SERIAL_NUMBER} in relay mode"
+        )
+    return config
+
+
+CONFIG_SCHEMA = cv.All(CONFIG_SCHEMA, _validate_monitor)
 
 
 async def _add_switch(parent, conf, parent_setter):
@@ -391,6 +478,36 @@ async def to_code(config):
     if CONF_PAIRING_SOURCE_SENSOR in config:
         ts = await text_sensor.new_text_sensor(config[CONF_PAIRING_SOURCE_SENSOR])
         cg.add(var.set_pairing_source_sensor(ts))
+
+    # OEM remote handling
+    mode = config[CONF_REMOTE_MODE]
+    if mode != "off":
+        cg.add(var.set_remote_mode(REMOTE_MODES[mode]))
+    if CONF_CONFLICT_POLICY in config:
+        cg.add(var.set_conflict_policy(config[CONF_CONFLICT_POLICY]))
+    if CONF_REMOTE_SERIAL_NUMBER in config:
+        recc = config[CONF_REMOTE_ECC_CONSTANTS]
+        cg.add(
+            var.set_remote_identity(
+                config[CONF_REMOTE_SERIAL_NUMBER],
+                recc[CONF_ECC_C1],
+                recc[CONF_ECC_D1],
+                recc[CONF_ECC_C2],
+                recc[CONF_ECC_D2],
+            )
+        )
+    if CONF_REMOTE_LOCKOUT in config:
+        await _add_switch(var, config[CONF_REMOTE_LOCKOUT], var.set_remote_lockout_switch)
+    if CONF_LAST_COMMAND_SOURCE in config:
+        ts = await text_sensor.new_text_sensor(config[CONF_LAST_COMMAND_SOURCE])
+        cg.add(var.set_last_command_source_sensor(ts))
+    for conf in config.get(CONF_ON_REMOTE_COMMAND, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(
+            trigger,
+            [(cg.std_string, "verdict"), (cg.std_string, "action")],
+            conf,
+        )
 
     # Heat-mode config entities (consumed by the climate). Registered before
     # the climate so we can hand the references in at climate construction.

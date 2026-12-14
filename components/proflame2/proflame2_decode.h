@@ -94,6 +94,14 @@ class ProFlame2Decoder {
   // (every 26 bits added). Used by host tests that want to bypass timing.
   Status ingest_chip(bool chip);
 
+  // Run the framer over whatever is buffered and clear it. For continuous
+  // RX: if the line goes quiet after a burst, no closing edge arrives to
+  // trigger the >6 ms end-of-burst check, so the caller flushes on a timer.
+  // No-op unless chips are buffered and now_us is > 6 ms past the last edge.
+  Status flush(uint32_t now_us);
+  bool has_pending_chips() const { return bit_count_ > 0; }
+  uint32_t last_edge_us() const { return last_edge_us_; }
+
   const DecodedPacket &get_packet() const { return last_packet_; }
 
   // Diagnostics — not consumed by callers, just for log/test introspection.

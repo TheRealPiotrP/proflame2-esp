@@ -37,7 +37,8 @@ Symptoms:
 - Climate-driven heat cycles get clobbered by stray remote presses.
 - A bump to the remote in a drawer triggers a real fireplace command.
 
-**Fix: pull the batteries from the OEM remote.** Keep them somewhere safe —
+**Fix: pull the batteries from the OEM remote** (or, to keep using it, set
+[`remote_mode`](remote-monitor.md)). Keep them somewhere safe —
 you may want the remote later for fallback control or to re-clone if NVS gets
 wiped.
 

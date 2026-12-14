@@ -15,6 +15,11 @@
 #include "esphome/core/preferences.h"
 #include "proflame2_cc1101_regs.h"
 #include "proflame2_decode.h"
+#include "proflame2_sync.h"
+#include "esphome/core/automation.h"
+#include "esphome/core/helpers.h"
+#include <functional>
+#include <string>
 #include <atomic>
 #include <cstdint>
 
@@ -155,8 +160,10 @@ class ProFlame2Component : public Component,
   // pairs into a lock-free ring buffer; service_rx_() drains it in loop()
   // and feeds the decoder when a learn flow is active. Refuses to start
   // while a TX is queued or in flight; idempotent.
-  void start_rx_capture();
-  void stop_rx_capture();
+  // verbose=false suppresses the INFO register dump; monitor mode restarts
+  // RX after every transmit and would otherwise flood the log.
+  void start_rx_capture(bool verbose = true);
+  void stop_rx_capture(bool verbose = true);
 
   // Wipe the learned-state NVS blob and reboot. After the reboot,
   // load_learned_state_() returns false and the component falls back to the
@@ -254,6 +261,48 @@ class ProFlame2Component : public Component,
     d2 = this->ecc_d2_;
   }
 
+  // ======== OEM remote handling: remote_mode sync | relay ================
+  // When enabled, the CC1101 sits in RX whenever it isn't transmitting and
+  // decodes the OEM remote's packets. SYNC mirrors them into HA (shared
+  // pairing); RELAY re-transmits accepted ones under the ESP's own identity.
+  // See docs/remote-monitor.md.
+  void set_remote_mode(RemoteMode m) {
+    this->monitor_enabled_ = true;
+    this->remote_sync_.set_mode(m);
+  }
+  bool is_remote_monitor_enabled() const { return this->monitor_enabled_; }
+  bool is_relay_mode() const {
+    return this->monitor_enabled_ &&
+           this->remote_sync_.mode() == RemoteMode::kRelay;
+  }
+  void set_conflict_policy(ConflictPolicy p) { this->remote_sync_.set_policy(p); }
+  void set_remote_lockout(bool on);
+  // RELAY: the OEM remote's identity (what we listen for). Distinct from
+  // serial_number_/ecc_* (what we transmit, and what the IFC is paired to).
+  // YAML seeds it; learn-mode in relay mode overrides it via NVS.
+  void set_remote_identity(uint32_t serial, uint8_t c1, uint8_t d1, uint8_t c2,
+                           uint8_t d2) {
+    this->remote_id_.serial = serial & 0x00FFFFFFu;
+    this->remote_id_.c1 = c1 & 0x0F;
+    this->remote_id_.d1 = d1 & 0x0F;
+    this->remote_id_.c2 = c2 & 0x0F;
+    this->remote_id_.d2 = d2 & 0x0F;
+    this->remote_id_valid_ = true;
+  }
+  void set_last_command_source_sensor(text_sensor::TextSensor *ts) {
+    this->last_command_source_sensor_ = ts;
+  }
+  void set_remote_lockout_switch(switch_::Switch *sw) {
+    this->remote_lockout_switch_ = sw;
+  }
+  // Fired for every remote packet that matters (press / heartbeat /
+  // heartbeat_conflict). Args: verdict name, action taken
+  // ("adopt" | "reassert" | "forward" | "block" | "none").
+  void add_on_remote_command_callback(
+      std::function<void(std::string, std::string)> &&cb) {
+    this->remote_command_callback_.add(std::move(cb));
+  }
+
   // DEBUG FUNCTIONS
   void debug_minimal_tx();
   void debug_check_config();
@@ -322,6 +371,21 @@ class ProFlame2Component : public Component,
   // Learn-mode helpers (implemented in proflame2_learn.cpp).
   void service_learn_();
   void on_packet_decoded_(const DecodedPacket &p);
+
+  // Remote-monitor helpers (implemented in proflame2_monitor.cpp).
+  void service_monitor_();
+  void on_monitor_packet_(const DecodedPacket &p);
+  void apply_remote_state_(WireState w);
+  WireState local_wire_() const;
+  // Identity whose packets we decode: the shared one in SYNC, the OEM
+  // remote's own in RELAY.
+  PairingIdentity listen_identity_() const;
+  void load_remote_identity_();
+  bool save_remote_identity_(const PairingIdentity &id);
+  void schedule_send_(const char *source, uint32_t delay_ms);
+  void publish_command_source_(const char *source);
+  void load_remote_state_();
+  void save_remote_state_(WireState w);
   bool save_learned_state_(uint32_t serial, uint8_t c1, uint8_t d1,
                            uint8_t c2, uint8_t d2);
 
@@ -398,6 +462,35 @@ class ProFlame2Component : public Component,
   uint32_t learn_persisted_ms_{0};
   ProFlame2Decoder learn_decoder_{};
 
+  // Remote monitor state.
+  bool monitor_enabled_{false};
+  ProFlame2Decoder monitor_decoder_{};
+  RemoteSync remote_sync_{};
+  // True while apply_remote_state_() drives the set_*() methods: they publish
+  // to HA as usual but queue_send() is suppressed — the fireplace already
+  // obeyed the remote, so echoing it back would be pointless RF.
+  bool applying_remote_{false};
+  // Our transmissions in response to the remote (SYNC reassert, RELAY
+  // forward) wait until the remote has stopped talking; transmitting on top
+  // of it would collide. The deadline slides with every remote packet.
+  bool deferred_send_pending_{false};
+  uint32_t deferred_send_at_ms_{0};
+  const char *deferred_send_source_{"home_assistant"};
+  static constexpr uint32_t kReassertDelayMs = 1500;
+  // One burst is 5 repeats ≈ 0.25 s; forward right after it.
+  static constexpr uint32_t kRelayForwardDelayMs = 400;
+  PairingIdentity remote_id_{};
+  bool remote_id_valid_{false};
+  ESPPreferenceObject pref_remote_id_;
+  switch_::Switch *remote_lockout_switch_{nullptr};
+  // Gap after a TX completes before RX resumes.
+  static constexpr uint32_t kMonitorResumeMs = 50;
+  ESPPreferenceObject pref_remote_;
+  text_sensor::TextSensor *last_command_source_sensor_{nullptr};
+  // Published to last_command_source when the next TX actually goes out.
+  const char *next_tx_source_{"home_assistant"};
+  CallbackManager<void(std::string, std::string)> remote_command_callback_{};
+
   // Component references
   switch_::Switch *power_switch_{nullptr};
   switch_::Switch *pilot_switch_{nullptr};
@@ -437,6 +530,19 @@ class ProFlame2Component : public Component,
   static constexpr uint16_t TX_REPEAT_GAP_MS = 2;  // tighter gap to keep repeats in one burst
   uint8_t tx_repeat_left_{0};
   uint32_t tx_next_repeat_ms_{0};
+};
+
+// YAML `on_remote_command:` — variables `verdict` ("press" | "heartbeat" |
+// "heartbeat_conflict") and `action` ("adopt" | "reassert" | "forward" |
+// "block" | "none").
+class RemoteCommandTrigger : public Trigger<std::string, std::string> {
+ public:
+  explicit RemoteCommandTrigger(ProFlame2Component *parent) {
+    parent->add_on_remote_command_callback(
+        [this](std::string verdict, std::string action) {
+          this->trigger(verdict, action);
+        });
+  }
 };
 
 }  // namespace proflame2

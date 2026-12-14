@@ -28,5 +28,13 @@ add_executable(test_decode
 )
 target_include_directories(test_decode PRIVATE ${CMAKE_CURRENT_LIST_DIR}/..)
 
+add_executable(test_sync
+  ${CMAKE_CURRENT_LIST_DIR}/../proflame2_decode.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/../proflame2_sync.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/test_sync.cpp
+)
+target_include_directories(test_sync PRIVATE ${CMAKE_CURRENT_LIST_DIR}/..)
+
 enable_testing()
 add_test(NAME decoder COMMAND test_decode)
+add_test(NAME sync COMMAND test_sync)

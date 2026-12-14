@@ -25,6 +25,7 @@
     "Persistent heat-mode config entities (flame/fan/secondary)",
     "On-device LCD + rotary encoder UI (T-Embed CC1101)",
     "On-device learn-mode pairing (recovers serial + ECC from OEM remote)",
+    "Keep the OEM remote: sync mode (shared pairing) or relay mode (ESP man-in-the-middle with lockout)",
     "Home Assistant integration",
     "Web interface",
     "MQTT support",

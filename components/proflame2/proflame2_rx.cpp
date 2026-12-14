@@ -34,7 +34,7 @@ void IRAM_ATTR ProFlame2Component::rx_isr_(ProFlame2Component *self) {
   self->rx_ring_head_.store(next, std::memory_order_release);
 }
 
-void ProFlame2Component::start_rx_capture() {
+void ProFlame2Component::start_rx_capture(bool verbose) {
   if (this->rx_active_) {
     return;  // idempotent
   }
@@ -71,6 +71,15 @@ void ProFlame2Component::start_rx_capture() {
   this->rx_active_ = true;
   this->send_strobe(CC1101_SRX);
 
+  // Fresh decoder for the monitor path: a burst cut off by the last TX must
+  // not leave half a packet in the bit buffer.
+  this->monitor_decoder_.reset();
+
+  if (!verbose) {
+    ESP_LOGV(TAG_RX, "RX capture (re)started");
+    return;
+  }
+
   // Give the chip a beat to enter RX, then dump key registers + RSSI so we
   // can confirm what's actually loaded vs what we wrote, and whether it's
   // hearing anything on the antenna.
@@ -95,7 +104,7 @@ void ProFlame2Component::start_rx_capture() {
   ESP_LOGI(TAG_RX, "RX capture started");
 }
 
-void ProFlame2Component::stop_rx_capture() {
+void ProFlame2Component::stop_rx_capture(bool verbose) {
   if (!this->rx_active_) {
     return;
   }
@@ -109,6 +118,9 @@ void ProFlame2Component::stop_rx_capture() {
   const size_t head = this->rx_ring_head_.load(std::memory_order_relaxed);
   const size_t tail = this->rx_ring_tail_.load(std::memory_order_relaxed);
   const size_t pending = (head + kRxRingSize - tail) % kRxRingSize;
+  if (!verbose) {
+    return;
+  }
   ESP_LOGI(TAG_RX, "RX capture stopped (pending=%u, overflows=%u)",
            static_cast<unsigned>(pending),
            static_cast<unsigned>(
@@ -145,6 +157,12 @@ void ProFlame2Component::service_rx_() {
           this->learn_decoder_.ingest_edge(p.timestamp_us, p.level);
       if (status == ProFlame2Decoder::Status::kPacketReady) {
         this->on_packet_decoded_(this->learn_decoder_.get_packet());
+      }
+    } else if (this->monitor_enabled_) {
+      const auto status =
+          this->monitor_decoder_.ingest_edge(p.timestamp_us, p.level);
+      if (status == ProFlame2Decoder::Status::kPacketReady) {
+        this->on_monitor_packet_(this->monitor_decoder_.get_packet());
       }
     }
 

@@ -76,6 +76,7 @@ component, same protocol, manual wiring + manual pairing.
 | · [On-device (plain ESP32)](docs/pairing-esp32.md) | HA-driven, requires `gdo0_pin` wired |
 | · [SDR capture (any board)](docs/pairing-sdr.md) | rtl_433 / OMG / pair-as-new-remote |
 | [Climate (thermostat)](docs/climate.md) | HEAT/OFF behavior, HomeKit fan modes |
+| [Keeping the OEM remote](docs/remote-monitor.md) | `remote_mode`: sync (shared pairing) or relay (ESP in the middle) |
 | [Device UI (T-Embed)](docs/device-ui.md) | LCD + encoder gestures, LED strip, backlight |
 | [Standalone web UI](docs/web-ui.md) | HA-free fallback over `web_server:` |
 | [Home Assistant entities](docs/entities.md) | full entity list, boot defaults, state restoration |

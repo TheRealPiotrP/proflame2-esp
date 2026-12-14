@@ -121,6 +121,19 @@ class ProFlame2HeatSecondaryFlameSwitch : public switch_::Switch, public Compone
 // HA-side trigger to start the learn-mode pairing flow without needing to
 // physically press the on-device pair button. T-Embed users still get the
 // on-device encoder long-press shortcut.
+// Relay-mode remote lockout: while ON, the OEM remote can't light the
+// fireplace (it can still turn it off). restore_mode honored at setup.
+class ProFlame2RemoteLockoutSwitch : public switch_::Switch, public Component {
+ public:
+  void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
+  void setup() override;
+  void write_state(bool state) override;
+  float get_setup_priority() const override { return setup_priority::DATA; }
+
+ protected:
+  ProFlame2Component *parent_{nullptr};
+};
+
 class ProFlame2PairButton : public button::Button, public Component {
  public:
   void set_parent(ProFlame2Component *parent) { this->parent_ = parent; }
